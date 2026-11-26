@@ -2,7 +2,7 @@ FROM python:3.11-slim
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
-    DB_PATH=/data/kitchen.db
+    DB_PATH=/data/handover.db
 
 WORKDIR /app
 

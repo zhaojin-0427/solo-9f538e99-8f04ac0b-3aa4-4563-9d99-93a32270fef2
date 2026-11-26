@@ -1,106 +1,124 @@
-"""Pydantic request / response schemas."""
+"""Pydantic request / response schemas for meal-box handover."""
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
-LINE_A = "A"
-LINE_B = "B"
-LINES = (LINE_A, LINE_B)
+MealResultValue = Literal["received", "returned"]
 
 
-# ---------- ingredient ----------
-class IngredientIn(BaseModel):
-    batch_no: str = Field(min_length=1, max_length=64)
-    name: str = Field(default="", max_length=128)
-    allergens: list[str] = Field(default_factory=list)
+# ---------- create ----------
+class BoxCreate(BaseModel):
+    box_code: str = Field(min_length=1, max_length=64)
+    product_batch_no: str = Field(min_length=1, max_length=128)
+    box_no_start: int = Field(ge=1)
+    box_no_end: int = Field(ge=1)
 
-    @field_validator("allergens")
+    @field_validator("box_code", "product_batch_no")
     @classmethod
-    def _dedup(cls, v: list[str]) -> list[str]:
-        return sorted({a.strip() for a in v if a.strip()})
+    def _strip(cls, v: str) -> str:
+        v = v.strip()
+        if not v:
+            raise ValueError("must not be blank")
+        return v
+
+    @model_validator(mode="after")
+    def _range(self) -> "BoxCreate":
+        if self.box_no_end < self.box_no_start:
+            raise ValueError("box_no_end must be >= box_no_start")
+        return self
+
+    @property
+    def meal_count(self) -> int:
+        return self.box_no_end - self.box_no_start + 1
 
 
-class IngredientOut(IngredientIn):
-    id: int
+class HandoverCreate(BaseModel):
+    handover_no: str = Field(min_length=1, max_length=64)
+    boxes: list[BoxCreate] = Field(min_length=1)
 
-
-# ---------- refs ----------
-class PackRefIn(BaseModel):
-    kind: Literal["ingredient", "rework"]
-    ref_no: str = Field(min_length=1, max_length=64)
-
-
-# ---------- operations ----------
-class PackIn(BaseModel):
-    seq: int = Field(ge=1)
-    line: Literal["A", "B"]
-    product_batch_no: str = Field(min_length=1, max_length=64)
-    refs: list[PackRefIn] = Field(default_factory=list)
-    label_allergens: list[str] = Field(default_factory=list)
-
-    @field_validator("label_allergens")
+    @field_validator("handover_no")
     @classmethod
-    def _dedup_label(cls, v: list[str]) -> list[str]:
-        return sorted({a.strip() for a in v if a.strip()})
+    def _strip(cls, v: str) -> str:
+        v = v.strip()
+        if not v:
+            raise ValueError("must not be blank")
+        return v
+
+    @model_validator(mode="after")
+    def _unique_codes(self) -> "HandoverCreate":
+        codes = [b.box_code for b in self.boxes]
+        if len(codes) != len(set(codes)):
+            raise ValueError("box_code must be unique within a handover")
+        return self
 
 
-class CleanIn(BaseModel):
-    seq: int = Field(ge=1)
-    line: Literal["A", "B"]
-    passed: bool
+class MealResultIn(BaseModel):
+    result: MealResultValue
 
 
-class OperationOut(BaseModel):
-    id: int
-    seq: int
-    line: str
-    op_type: str
-    product_batch_no: str | None
-    label_allergens: list[str] | None
-    actual_allergens: list[str] | None
-    actual_paths: list[list[str]] | None
-    on_hold: bool | None
-    passed: bool | None
-    refs: list[PackRefIn]
+# ---------- counts ----------
+class OrderCountsOut(BaseModel):
+    handover_no: str
+    signed: bool
+    meal_total: int
+    received: int
+    returned: int
+    unmarked: int
+    explicit_received: int
+    explicit_returned: int
 
 
-# ---------- hold list ----------
-class HoldItem(BaseModel):
+class BoxCountsOut(BaseModel):
+    handover_no: str
+    box_code: str
     product_batch_no: str
-    seq: int
-    line: str
-    missing_on_label: list[str]          # 漏标：实际含有但标签未印的过敏原
-    missing_fields: list[str]            # 缺项：批号 / 用料 / 标签过敏原未填
-    trace_paths: list[list[str]]         # 每个漏标过敏原追到原料的路径
-    unknown_refs: list[str]              # 引用了不存在的用料/成品批号
+    box_no_start: int
+    box_no_end: int
+    meal_count: int
+    signed: bool
+    order_signed: bool
+    received: int
+    returned: int
+    unmarked: int
+    explicit_received: int
+    explicit_returned: int
 
 
-class HoldListOut(BaseModel):
-    generated: bool
-    items: list[HoldItem]
-    held_batch_count: int
+class MealOut(BaseModel):
+    handover_no: str
+    box_code: str
+    box_no: int
+    explicit: bool
+    recorded_result: MealResultValue | None
+    effective: Literal["received", "returned", "unmarked"]
 
 
-# ---------- correction ----------
-class CorrectCleanIn(BaseModel):
-    passed: bool
+class HandoverOut(BaseModel):
+    handover_no: str
+    created_at: datetime
+    signed: bool
+    counts: OrderCountsOut
+    boxes: list[BoxCountsOut]
 
 
-class CorrectCleanOut(BaseModel):
-    seq: int
-    line: str
-    previous_passed: bool
-    new_passed: bool
+class HandoverSummaryOut(BaseModel):
+    handover_no: str
+    created_at: datetime
+    signed: bool
+    meal_total: int
+    received: int
+    returned: int
+    unmarked: int
+
+
+class ActionOut(BaseModel):
+    handover_no: str
+    level: Literal["order", "box", "meal"]
+    box_code: str | None = None
+    box_no: int | None = None
     changed: bool
-    examined_batch_nos: list[str]        # 实查批号：波及范围内真正复核到的成品批
-    examined_count: int
-    hold_list: HoldListOut
-    message: str
-
-
-class StatusOut(BaseModel):
-    operation_count: int
-    ingredient_count: int
-    lines: dict[str, dict]
+    order: OrderCountsOut
+    box: BoxCountsOut | None = None

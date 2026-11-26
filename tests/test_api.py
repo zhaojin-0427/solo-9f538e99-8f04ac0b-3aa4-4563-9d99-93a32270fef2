@@ -1,7 +1,8 @@
-"""End-to-end API tests, including the cross-line rework cleaning correction."""
+"""End-to-end API tests for the meal-box handover system."""
 from __future__ import annotations
 
 import os
+import sys
 import tempfile
 
 import pytest
@@ -13,8 +14,6 @@ def client():
     tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
     tmp.close()
     os.environ["DB_PATH"] = tmp.name
-    # Drop cached app modules so the package re-imports against the temp DB.
-    import sys
     for name in [m for m in sys.modules if m == "app" or m.startswith("app.")]:
         del sys.modules[name]
 
@@ -25,207 +24,278 @@ def client():
     os.unlink(tmp.name)
 
 
-def _ingredient(client, batch_no, allergens, name=""):
-    r = client.post("/ingredients", json={
-        "batch_no": batch_no, "name": name, "allergens": allergens})
-    assert r.status_code == 201, r.text
+H = "H1"
+
+
+def _create(client, handover_no=H, boxes=None, expect=201):
+    if boxes is None:
+        boxes = [
+            {"box_code": "B1", "product_batch_no": "P-1",
+             "box_no_start": 1, "box_no_end": 3},
+            {"box_code": "B2", "product_batch_no": "P-2",
+             "box_no_start": 4, "box_no_end": 6},
+        ]
+    r = client.post("/handovers", json={"handover_no": handover_no, "boxes": boxes})
+    assert r.status_code == expect, r.text
     return r.json()
 
 
-def _pack(client, seq, line, product, refs, labels):
-    r = client.post("/operations/pack", json={
-        "seq": seq, "line": line, "product_batch_no": product,
-        "refs": refs, "label_allergens": labels})
-    assert r.status_code == 201, r.text
-    return r.json()
-
-
-def _clean(client, seq, line, passed):
-    r = client.post("/operations/clean", json={
-        "seq": seq, "line": line, "passed": passed})
-    assert r.status_code == 201, r.text
-    return r.json()
-
-
-def test_ingredient_and_empty_status(client):
-    _ingredient(client, "I1", ["egg"])
-    r = client.get("/status")
-    assert r.status_code == 200
-    assert r.json()["ingredient_count"] == 1
-
-
-def test_direct_ingredient_allergen_and_label_gap(client):
-    _ingredient(client, "I1", ["egg", "milk"])
-    pack = _pack(client, 1, "A", "P1",
-                 [{"kind": "ingredient", "ref_no": "I1"}], ["egg"])
-    assert pack["actual_allergens"] == ["egg", "milk"]
-    holds = client.get("/holds").json()
-    item = holds["items"][0]
-    assert item["product_batch_no"] == "P1"
-    assert item["missing_on_label"] == ["milk"]
-    # path reaches the root ingredient
-    path = next(p for p in item["trace_paths"] if p[-1] == "milk")
-    assert path == ["P1", "ingredient:I1", "milk"]
-
-
-def test_missing_fields_hold(client):
-    _ingredient(client, "I1", [])
-    _pack(client, 1, "A", "P1", [], [])
-    item = client.get("/holds").json()["items"][0]
-    assert item["missing_fields"] == ["materials", "label_allergens"]
-
-
-def test_unknown_refs_reported(client):
-    _pack(client, 1, "A", "P1",
-          [{"kind": "ingredient", "ref_no": "GHOST"}], [])
-    item = client.get("/holds").json()["items"][0]
-    assert item["unknown_refs"] == ["ingredient:GHOST"]
-
-
-def test_seq_conflict_and_duplicate_product(client):
-    _ingredient(client, "I1", [])
-    _pack(client, 1, "A", "P1",
-          [{"kind": "ingredient", "ref_no": "I1"}], [])
-    r = client.post("/operations/pack", json={
-        "seq": 1, "line": "B", "product_batch_no": "P2",
-        "refs": [{"kind": "ingredient", "ref_no": "I1"}],
-        "label_allergens": []})
-    assert r.status_code == 409
-    r = client.post("/operations/pack", json={
-        "seq": 2, "line": "B", "product_batch_no": "P1",
-        "refs": [{"kind": "ingredient", "ref_no": "I1"}],
-        "label_allergens": []})
-    assert r.status_code == 409
-
-
-def test_residue_cleaning_and_rework_survival(client):
-    _ingredient(client, "I1", ["egg"])
-    # P1 on line A carries egg and leaves egg residue on A
-    _pack(client, 1, "A", "P1",
-          [{"kind": "ingredient", "ref_no": "I1"}], ["egg"])
-    # failed cleaning: residue stays
-    _clean(client, 2, "A", False)
-    # P2 has no allergen input but inherits line-A residue
-    p2 = _pack(client, 3, "A", "P2", [], [])
-    assert p2["actual_allergens"] == ["egg"]
-    # passed cleaning clears residue; P3 is clean
-    _clean(client, 4, "A", True)
-    p3 = _pack(client, 5, "A", "P3", [], [])
-    assert p3["actual_allergens"] == []
-    # but reworking pre-cleaning P1 still brings egg back
-    p4 = _pack(client, 6, "B", "P4",
-               [{"kind": "rework", "ref_no": "P1"}], [])
-    assert p4["actual_allergens"] == ["egg"]
-    paths = p4["actual_paths"]
-    assert ["P4", "rework:P1", "ingredient:I1", "egg"] in paths
-
-
-def test_cross_line_rework_cleaning_correction(client):
-    """Full required scenario.
-
-    Line A: P1(egg) -> clean(seq2) -> P2(no input) ; Line B later reworks P2.
-    First the cleaning passes: no residue, P2 clean, cross-line rework clean.
-    Correct it to failed: residue re-appears, P2 and every transitive rework
-    descendant (on B) must show up as examined batches and as hold items.
-    """
-    _ingredient(client, "I1", ["egg"])
-    _pack(client, 1, "A", "P1",
-          [{"kind": "ingredient", "ref_no": "I1"}], ["egg"])
-    _clean(client, 2, "A", True)                       # initially passes
-    p2 = _pack(client, 3, "A", "P2", [], [])
-    assert p2["actual_allergens"] == []
-    # line B reworks P2 across lines, then reworks its own output again
-    p3 = _pack(client, 4, "B", "P3",
-               [{"kind": "rework", "ref_no": "P2"}], [])
-    p4 = _pack(client, 5, "B", "P4",
-               [{"kind": "rework", "ref_no": "P3"}], [])
-    assert p3["actual_allergens"] == []
-    assert p4["actual_allergens"] == []
-    assert client.get("/holds").json()["held_batch_count"] >= 1  # missing fields
-
-    # correct cleaning seq 2: pass -> fail
-    r = client.post("/operations/clean/2/correct", json={"passed": False})
+def _order(client, h=H):
+    r = client.get(f"/handovers/{h}/counts")
     assert r.status_code == 200, r.text
-    body = r.json()
+    return r.json()
+
+
+def _box(client, code, h=H):
+    r = client.get(f"/handovers/{h}/boxes/{code}/counts")
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def _meal(client, code, no, h=H):
+    r = client.get(f"/handovers/{h}/boxes/{code}/meals/{no}")
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def _post(client, path, h=H, expect=200):
+    r = client.post(f"/handovers/{h}{path}")
+    assert r.status_code == expect, r.text
+    return r.json()
+
+
+def test_create_order_and_boxes_only(client):
+    body = _create(client)
+    assert body["signed"] is False
+    assert body["counts"]["meal_total"] == 6
+    assert body["counts"]["received"] == 0
+    assert body["counts"]["returned"] == 0
+    assert body["counts"]["unmarked"] == 6
+    assert [b["box_code"] for b in body["boxes"]] == ["B1", "B2"]
+    # continuous range, both ends inclusive
+    assert body["boxes"][0]["box_no_start"] == 1
+    assert body["boxes"][0]["box_no_end"] == 3
+    assert body["boxes"][0]["meal_count"] == 3
+
+
+def test_create_validation(client):
+    _create(client, boxes=[], expect=422)
+    _create(client, "BAD", boxes=[{
+        "box_code": "B1", "product_batch_no": "P", "box_no_start": 5, "box_no_end": 4,
+    }], expect=422)
+    _create(client, "DUP", boxes=[
+        {"box_code": "B1", "product_batch_no": "P", "box_no_start": 1, "box_no_end": 2},
+        {"box_code": "B1", "product_batch_no": "P", "box_no_start": 3, "box_no_end": 4},
+    ], expect=422)
+    _create(client)
+    _create(client, expect=409)  # duplicate handover_no
+    r = client.post("/handovers", json={"handover_no": "NEW", "boxes": [
+        {"box_code": "B9", "product_batch_no": "P", "box_no_start": 1, "box_no_end": 1}]})
+    assert r.status_code == 201
+
+
+def test_order_sign_and_undo(client):
+    _create(client)
+    body = _post(client, "/sign")
+    assert body["level"] == "order" and body["changed"] is True
+    assert body["order"]["received"] == 6
+    assert body["order"]["unmarked"] == 0
+    assert _box(client, "B1")["received"] == 3
+
+    again = _post(client, "/sign")
+    assert again["changed"] is False  # repeated sign counts once
+    assert again["order"]["received"] == 6
+
+    body = _post(client, "/undo-sign")
     assert body["changed"] is True
-    assert body["examined_batch_nos"] == ["P2", "P3", "P4"]
-    assert body["examined_count"] == 3
-
-    # hold list regenerated together with the correction
-    held = {i["product_batch_no"]: i for i in body["hold_list"]["items"]}
-    assert set(held) >= {"P2", "P3", "P4"}
-    assert held["P2"]["missing_on_label"] == ["egg"]
-    # full trace from P4 back across rework + residue to the ingredient
-    rework_path = ["P4", "rework:P3", "rework:P2", "residue:P1",
-                   "ingredient:I1", "egg"]
-    assert rework_path in held["P4"]["trace_paths"]
-    # line-B residue left by P3 is an equally valid source
-    residue_path = ["P4", "residue:P3", "rework:P2", "residue:P1",
-                    "ingredient:I1", "egg"]
-    assert residue_path in held["P4"]["trace_paths"]
-
-    # correction is durable
-    ops = {o["seq"]: o for o in client.get("/operations").json()}
-    assert ops[2]["passed"] is False
-    assert ops[5]["actual_allergens"] == ["egg"]
-
-    # correcting back to pass must clear everything again
-    r2 = client.post("/operations/clean/2/correct", json={"passed": True})
-    assert r2.json()["examined_batch_nos"] == ["P2", "P3", "P4"]
-    ops = {o["seq"]: o for o in client.get("/operations").json()}
-    assert ops[3]["actual_allergens"] == []
-    assert ops[5]["actual_allergens"] == []
+    assert _order(client)["received"] == 0
+    assert _order(client)["unmarked"] == 6
+    assert _box(client, "B1")["received"] == 0
+    assert _post(client, "/undo-sign")["changed"] is False
 
 
-def test_correction_unchanged_keeps_result(client):
-    _ingredient(client, "I1", ["egg"])
-    _pack(client, 1, "A", "P1",
-          [{"kind": "ingredient", "ref_no": "I1"}], ["egg"])
-    _clean(client, 2, "A", True)
-    _pack(client, 3, "A", "P2", [], [])
-    r = client.post("/operations/clean/2/correct", json={"passed": True})
-    assert r.status_code == 200
-    assert r.json()["changed"] is False
-    assert r.json()["examined_batch_nos"] == ["P2"]
+def test_box_sign_and_undo(client):
+    _create(client)
+    body = _post(client, "/boxes/B1/sign")
+    assert body["box"]["signed"] is True
+    assert body["box"]["received"] == 3
+    assert body["order"]["received"] == 3
+    assert body["order"]["unmarked"] == 3
+    assert _box(client, "B2")["received"] == 0
+
+    assert _post(client, "/boxes/B1/sign")["changed"] is False
+    assert _order(client)["received"] == 3
+
+    _post(client, "/boxes/B1/undo-sign")
+    assert _box(client, "B1")["received"] == 0
+    assert _order(client)["received"] == 0
 
 
-def test_correction_404(client):
-    r = client.post("/operations/clean/99/correct", json={"passed": True})
+def test_single_meal_receive_and_return(client):
+    _create(client)
+    body = _post(client, "/boxes/B1/meals/2/receive")
+    assert body["level"] == "meal" and body["changed"] is True
+    assert _meal(client, "B1", 2)["effective"] == "received"
+    assert _meal(client, "B1", 2)["explicit"] is True
+    assert _box(client, "B1")["received"] == 1
+    assert _box(client, "B1")["unmarked"] == 2
+    assert _order(client)["received"] == 1
+
+    # repeated same result counts once
+    again = _post(client, "/boxes/B1/meals/2/receive")
+    assert again["changed"] is False
+    assert _box(client, "B1")["received"] == 1
+
+    # changing result moves the bucket without double counting
+    body = _post(client, "/boxes/B1/meals/2/return")
+    assert body["changed"] is True
+    assert _box(client, "B1")["received"] == 0
+    assert _box(client, "B1")["returned"] == 1
+    assert _order(client)["returned"] == 1
+    assert _meal(client, "B1", 2)["effective"] == "returned"
+
+
+def test_single_meal_overrides_box_and_order_sign(client):
+    _create(client)
+    _post(client, "/sign")
+    _post(client, "/boxes/B1/meals/1/return")
+    # explicit return wins over order/box sign
+    assert _meal(client, "B1", 1)["effective"] == "returned"
+    assert _meal(client, "B1", 2)["effective"] == "received"
+    assert _order(client)["returned"] == 1
+    assert _order(client)["received"] == 5
+    assert _order(client)["unmarked"] == 0
+    assert _box(client, "B1")["returned"] == 1
+    assert _box(client, "B1")["received"] == 2
+
+    # explicit receive wins even when nothing is signed
+    _post(client, "/undo-sign")
+    _post(client, "/boxes/B2/meals/5/receive")
+    assert _meal(client, "B2", 5)["effective"] == "received"
+    assert _meal(client, "B2", 4)["effective"] == "unmarked"
+    assert _order(client)["received"] == 1
+    assert _order(client)["returned"] == 1  # B1#1 still explicitly returned
+    assert _order(client)["unmarked"] == 4
+
+
+def test_undo_at_registered_level_only(client):
+    _create(client)
+    _post(client, "/sign")
+    _post(client, "/boxes/B1/sign")
+    _post(client, "/boxes/B1/meals/2/return")
+
+    # meal undo clears only the meal record; box/order signs stay
+    _post(client, "/boxes/B1/meals/2/undo")
+    assert _meal(client, "B1", 2)["explicit"] is False
+    assert _meal(client, "B1", 2)["effective"] == "received"
+    assert _box(client, "B1")["signed"] is True
+    assert _order(client)["signed"] is True
+    assert _order(client)["returned"] == 0
+    assert _order(client)["received"] == 6
+
+    # undoing a meal with no record is 404
+    _post(client, "/boxes/B1/meals/2/undo", expect=404)
+    # undoing a box that is not signed changes nothing
+    assert _post(client, "/boxes/B2/undo-sign")["changed"] is False
+    assert _order(client)["received"] == 6
+
+
+def test_order_sign_does_not_erase_box_sign_or_meal_records(client):
+    _create(client)
+    _post(client, "/boxes/B1/sign")
+    _post(client, "/boxes/B2/meals/4/return")
+    _post(client, "/sign")
+    # box sign and meal record survive the order sign
+    assert _box(client, "B1")["signed"] is True
+    assert _meal(client, "B2", 4)["recorded_result"] == "returned"
+    assert _order(client)["returned"] == 1
+    assert _order(client)["received"] == 5
+    # undoing the order sign restores the box's own effect only
+    _post(client, "/undo-sign")
+    assert _box(client, "B1")["received"] == 3
+    assert _order(client)["received"] == 3
+    assert _order(client)["returned"] == 1
+    assert _order(client)["unmarked"] == 2
+
+
+def test_meal_number_bounds_and_unknowns(client):
+    _create(client)
+    _post(client, "/boxes/B1/meals/0/receive", expect=422)
+    _post(client, "/boxes/B1/meals/4/receive", expect=422)  # B1 is 1..3, B2 is 4..6
+    _post(client, "/boxes/NOPE/meals/1/receive", expect=404)
+    _post(client, "/boxes/NOPE/sign", expect=404)
+    r = client.post("/handovers/NOPE/sign")
     assert r.status_code == 404
-    r = client.post("/operations/clean/1/correct", json={"passed": True})
-    assert r.status_code == 404
 
 
-def test_failed_correction_keeps_previous_result(client, monkeypatch):
-    """If recomputation blows up mid-correction, the old result is retained."""
-    from app import crud
+def test_failed_write_leaves_last_committed_state(client, monkeypatch):
+    """If a write fails mid-way, the previous committed counts stay in force."""
+    from app import database, service
 
-    _ingredient(client, "I1", ["egg"])
-    _pack(client, 1, "A", "P1",
-          [{"kind": "ingredient", "ref_no": "I1"}], ["egg"])
-    _clean(client, 2, "A", True)
-    _pack(client, 3, "A", "P2", [], [])
-
-    ops = {o["seq"]: o for o in client.get("/operations").json()}
-    assert ops[2]["passed"] is True
-    assert ops[3]["actual_allergens"] == []
+    _create(client)
+    _post(client, "/sign")
+    before = _order(client)
 
     def boom(*_a, **_kw):
-        raise RuntimeError("simulated recompute failure")
+        raise RuntimeError("simulated failure after box flag set")
 
-    monkeypatch.setattr(crud, "recompute_and_persist", boom)
-    r = client.post("/operations/clean/2/correct", json={"passed": False})
-    assert r.status_code == 500
-
+    monkeypatch.setattr(service, "_apply_box_sign_delta", boom)
+    db = database.SessionLocal()
+    try:
+        database.begin_write(db)
+        with pytest.raises(RuntimeError):
+            service.sign_box(db, H, "B1")
+        db.rollback()
+    finally:
+        db.close()
     monkeypatch.undo()
-    ops = {o["seq"]: o for o in client.get("/operations").json()}
-    # previous conclusion and verdicts are still in force
-    assert ops[2]["passed"] is True
-    assert ops[3]["actual_allergens"] == []
-    assert ops[3]["on_hold"] is True  # missing-fields hold from before
+
+    # the box flag and the counters were rolled back together
+    assert _order(client) == before
+    assert _box(client, "B1")["signed"] is False
+    assert _box(client, "B1")["received"] == 3  # from the order sign only
+    assert client.get(f"/handovers/{H}/check").json()["ok"] is True
 
 
-def test_start_of_shift_no_residue(client):
-    # both lines start clean: a pack with no inputs carries nothing
-    p = _pack(client, 1, "B", "P1", [], ["egg"])
-    assert p["actual_allergens"] == []
+def test_counts_do_not_grow_with_box_count(client):
+    """Row accesses for sign/counts must be independent of box/meal volume."""
+    from sqlalchemy import event
+
+    counts = {"statements": 0}
+
+    from app import database
+
+    def before_cursor_execute(conn, cursor, statement, parameters, context, many):
+        counts["statements"] += 1
+
+    event.listen(database.engine, "before_cursor_execute", before_cursor_execute)
+    try:
+        small = [{"box_code": f"S{i}", "product_batch_no": "P",
+                  "box_no_start": i * 10 + 1, "box_no_end": i * 10 + 10} for i in range(2)]
+        large = [{"box_code": f"L{i}", "product_batch_no": "P",
+                  "box_no_start": i * 10 + 1, "box_no_end": i * 10 + 10} for i in range(200)]
+        _create(client, "SMALL", small)
+        _create(client, "LARGE", large)
+
+        def measure(path, h):
+            counts["statements"] = 0
+            r = client.post(f"/handovers/{h}{path}")
+            assert r.status_code == 200, r.text
+            return counts["statements"]
+
+        small_sign = measure("/sign", "SMALL")
+        large_sign = measure("/sign", "LARGE")
+        assert small_sign == large_sign
+
+        def measure_get(url):
+            counts["statements"] = 0
+            r = client.get(url)
+            assert r.status_code == 200, r.text
+            return counts["statements"]
+
+        assert measure_get("/handovers/SMALL/counts") == \
+            measure_get("/handovers/LARGE/counts")
+        assert measure_get("/handovers/LARGE/boxes/L7/counts") == \
+            measure_get("/handovers/SMALL/boxes/S1/counts")
+    finally:
+        event.remove(database.engine, "before_cursor_execute", before_cursor_execute)

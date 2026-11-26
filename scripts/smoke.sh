@@ -1,55 +1,39 @@
 #!/usr/bin/env bash
-# Live HTTP smoke run: cross-line rework + cleaning correction.
+# 对已启动的服务做完整交接流程试跑：开单 -> 整单签收 -> 逐盒复点 -> 撤销 -> 并发退回。
 set -euo pipefail
-B=http://127.0.0.1:8077
+B=${B:-http://127.0.0.1:8000}
+NO=${NO:-H-SMOKE-$$}
 j() { python3 -m json.tool --no-ensure-ascii 2>/dev/null || cat; }
 
-echo '== 1. 原料批次过敏原 =='
-curl -s -X POST "$B/ingredients" -H 'Content-Type: application/json' \
-  -d '{"batch_no":"I-EGG","name":"蛋液","allergens":["egg"]}' | j
-curl -s -X POST "$B/ingredients" -H 'Content-Type: application/json' \
-  -d '{"batch_no":"I-MILK","name":"奶粉","allergens":["milk","soy"]}' | j
+echo "== 1. 开单 $NO：B1=1..3，B2=4..6 =="
+curl -sf -X POST "$B/handovers" -H 'Content-Type: application/json' -d "{
+  \"handover_no\": \"$NO\",
+  \"boxes\": [
+    {\"box_code\":\"B1\",\"product_batch_no\":\"P-1\",\"box_no_start\":1,\"box_no_end\":3},
+    {\"box_code\":\"B2\",\"product_batch_no\":\"P-2\",\"box_no_start\":4,\"box_no_end\":6}
+  ]}" | j
 
-echo '== 2. A线 seq1 P-A1 用蛋液，标签正确印 egg =='
-curl -s -X POST "$B/operations/pack" -H 'Content-Type: application/json' \
-  -d '{"seq":1,"line":"A","product_batch_no":"P-A1",
-       "refs":[{"kind":"ingredient","ref_no":"I-EGG"}],
-       "label_allergens":["egg"]}' | j
+echo '== 2. 整单签收 =='
+curl -sf -X POST "$B/handovers/$NO/sign" | j
 
-echo '== 3. B线 seq2 P-B1 用奶粉，标签只印 milk，漏 soy =='
-curl -s -X POST "$B/operations/pack" -H 'Content-Type: application/json' \
-  -d '{"seq":2,"line":"B","product_batch_no":"P-B1",
-       "refs":[{"kind":"ingredient","ref_no":"I-MILK"}],
-       "label_allergens":["milk"]}' | j
+echo '== 3. 逐盒复点：2 号盒退回（单盒优先）=='
+curl -sf -X POST "$B/handovers/$NO/boxes/B1/meals/2/return" | j
 
-echo '== 4. A线 seq3 清洗：初判合格 =='
-curl -s -X POST "$B/operations/clean" -H 'Content-Type: application/json' \
-  -d '{"seq":3,"line":"A","passed":true}' | j
+echo '== 4. 查询单/箱数量 =='
+curl -sf "$B/handovers/$NO/counts" | j
+curl -sf "$B/handovers/$NO/boxes/B1/counts" | j
 
-echo '== 5. A线 seq4 P-A2 无新用料（清洗合格，应无残留）=='
-curl -s -X POST "$B/operations/pack" -H 'Content-Type: application/json' \
-  -d '{"seq":4,"line":"A","product_batch_no":"P-A2","refs":[],
-       "label_allergens":[]}' | j
+echo '== 5. 撤销该单盒记录，回到整单签收推断 =='
+curl -sf -X POST "$B/handovers/$NO/boxes/B1/meals/2/undo" | j
 
-echo '== 6. B线 seq5 P-B2 跨线回配 P-A2（此时应干净）=='
-curl -s -X POST "$B/operations/pack" -H 'Content-Type: application/json' \
-  -d '{"seq":5,"line":"B","product_batch_no":"P-B2",
-       "refs":[{"kind":"rework","ref_no":"P-A2"}],
-       "label_allergens":[]}' | j
+echo '== 6. 撤销整单签收，再整箱签收 B2 =='
+curl -sf -X POST "$B/handovers/$NO/undo-sign" | j
+curl -sf -X POST "$B/handovers/$NO/boxes/B2/sign" | j
 
-echo '== 7. A线 seq6 P-A3 跨线回配更早期的 P-A1（清洗前成品，egg 仍可带入）=='
-curl -s -X POST "$B/operations/pack" -H 'Content-Type: application/json' \
-  -d '{"seq":6,"line":"A","product_batch_no":"P-A3",
-       "refs":[{"kind":"rework","ref_no":"P-A1"}],
-       "label_allergens":["egg"]}' | j
-
-echo '== 8. 更正 seq3 清洗：合格 -> 不合格 =='
-curl -s -X POST "$B/operations/clean/3/correct" -H 'Content-Type: application/json' \
-  -d '{"passed":false}' | j
-
-echo '== 9. 当前暂扣清单 =='
-curl -s "$B/holds" | j
-
-echo '== 10. 再改回合格，确认残留链清空 =='
-curl -s -X POST "$B/operations/clean/3/correct" -H 'Content-Type: application/json' \
-  -d '{"passed":true}' | j
+echo '== 7. 并发退回 B1 的 1/2/3 号盒 =='
+for n in 1 2 3; do
+  curl -sf -X POST "$B/handovers/$NO/boxes/B1/meals/$n/return" >/dev/null &
+done
+wait
+curl -sf "$B/handovers/$NO/counts" | j
+curl -sf "$B/handovers/$NO/check" | j

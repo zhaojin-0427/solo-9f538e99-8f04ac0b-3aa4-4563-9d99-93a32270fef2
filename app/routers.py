@@ -1,161 +1,174 @@
-"""FastAPI routes for the central-kitchen allergen hold system."""
+"""FastAPI routes for the meal-box handover system.
+
+Every write endpoint runs in a serialized ``BEGIN IMMEDIATE`` transaction:
+the detail row and the ancestor counters are committed together, so a
+concurrent operation either happens entirely or not at all.  Reads open a
+snapshot transaction for one consistent view.
+"""
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from . import crud
-from .database import get_db
-from .engine import affected_closure
-from .models import IngredientBatch, Operation
+from . import service
+from .database import begin_read, begin_write, get_db
+from .models import Handover
 from .schemas import (
-    CorrectCleanIn,
-    CorrectCleanOut,
-    HoldListOut,
-    IngredientIn,
-    IngredientOut,
-    OperationOut,
-    PackIn,
-    CleanIn,
-    StatusOut,
+    ActionOut,
+    BoxCountsOut,
+    HandoverCreate,
+    HandoverOut,
+    HandoverSummaryOut,
+    MealOut,
+    OrderCountsOut,
 )
+from .service import ServiceError
 
 router = APIRouter()
 
 
-# ---------------- ingredients ----------------
-@router.post("/ingredients", response_model=IngredientOut, status_code=201,
-             tags=["ingredients"])
-def create_ingredient(data: IngredientIn, db: Session = Depends(get_db)):
-    if db.scalar(select(IngredientBatch).where(IngredientBatch.batch_no == data.batch_no)):
-        raise HTTPException(409, f"ingredient batch {data.batch_no} already exists")
-    row = IngredientBatch(**data.model_dump())
-    db.add(row)
-    db.commit()
-    db.refresh(row)
-    return row
+def _fail(exc: ServiceError) -> HTTPException:
+    return HTTPException(exc.status_code, str(exc))
 
 
-@router.get("/ingredients", response_model=list[IngredientOut], tags=["ingredients"])
-def list_ingredients(db: Session = Depends(get_db)):
-    return list(db.scalars(select(IngredientBatch).order_by(IngredientBatch.id)).all())
-
-
-# ---------------- operations ----------------
-def _check_seq_free(db: Session, seq: int) -> None:
-    if db.scalar(select(Operation.id).where(Operation.seq == seq)):
-        raise HTTPException(409, f"seq {seq} already used; operations must stay shift-ordered")
-
-
-@router.post("/operations/pack", response_model=OperationOut, status_code=201,
-             tags=["operations"])
-def create_pack(data: PackIn, db: Session = Depends(get_db)):
-    _check_seq_free(db, data.seq)
-    if db.scalar(select(Operation.id).where(
-            Operation.product_batch_no == data.product_batch_no)):
-        raise HTTPException(409, f"product batch {data.product_batch_no} already exists")
-    op = crud.add_pack(db, data)
+# ------------------------------------------------------------- creation
+@router.post("/handovers", response_model=HandoverOut, status_code=201, tags=["handover"])
+def create_handover(data: HandoverCreate, db: Session = Depends(get_db)):
+    """Create a handover order and its box records only (no sign-off)."""
+    begin_write(db)
     try:
-        db.flush()
-        crud.recompute_and_persist(db)
+        handover = service.create_handover(db, data)
         db.commit()
+    except ServiceError as exc:
+        db.rollback()
+        raise _fail(exc)
     except IntegrityError:
         db.rollback()
-        raise HTTPException(409, "conflicting operation")
-    db.refresh(op)
-    return crud.serialize_operation(op)
+        raise HTTPException(409, "handover or box code already exists")
+    return service.handover_view(db, handover)
 
 
-@router.post("/operations/clean", response_model=OperationOut, status_code=201,
-             tags=["operations"])
-def create_clean(data: CleanIn, db: Session = Depends(get_db)):
-    _check_seq_free(db, data.seq)
-    op = crud.add_clean(db, data)
-    db.flush()
-    crud.recompute_and_persist(db)
-    db.commit()
-    db.refresh(op)
-    return crud.serialize_operation(op)
+@router.get("/handovers", response_model=list[HandoverSummaryOut], tags=["handover"])
+def list_handovers(db: Session = Depends(get_db)):
+    begin_read(db)
+    rows = list(db.scalars(select(Handover).order_by(Handover.id)).all())
+    return [service.summary_view(h) for h in rows]
 
 
-@router.get("/operations", response_model=list[OperationOut], tags=["operations"])
-def list_operations(db: Session = Depends(get_db)):
-    ops = db.scalars(select(Operation).order_by(Operation.seq)).all()
-    return [crud.serialize_operation(op) for op in ops]
-
-
-# ---------------- hold list ----------------
-@router.get("/holds", response_model=HoldListOut, tags=["holds"])
-def get_holds(db: Session = Depends(get_db)):
-    packs = crud.recompute_and_persist(db)
-    db.commit()
-    return crud.build_hold_list(packs)
-
-
-# ---------------- cleaning correction ----------------
-@router.post("/operations/clean/{seq}/correct", response_model=CorrectCleanOut,
-             tags=["correction"])
-def correct_cleaning(seq: int, data: CorrectCleanIn, db: Session = Depends(get_db)):
-    """Correct one cleaning conclusion.
-
-    Only batches reachable afterwards (same-line residue chain, then transitive
-    rework including across lines) are re-examined and their batch numbers
-    returned. The new conclusion and the regenerated hold list take effect in
-    one transaction; on failure the previous result stays in force.
-    """
-    op = db.scalar(select(Operation).where(Operation.seq == seq))
-    if op is None or op.op_type != "clean":
-        raise HTTPException(404, f"cleaning operation with seq {seq} not found")
-
-    previous_passed = bool(op.passed)
-    changed = previous_passed != data.passed
-
+@router.get("/handovers/{handover_no}", response_model=HandoverOut, tags=["handover"])
+def get_handover(handover_no: str, db: Session = Depends(get_db)):
+    begin_read(db)
     try:
-        if changed:
-            op.passed = data.passed
-        # Full-shift recompute inside one transaction; rollback restores both
-        # the cleaning conclusion and every previously persisted verdict.
-        packs = crud.recompute_and_persist(db)
+        handover = service.get_handover(db, handover_no)
+    except ServiceError as exc:
+        raise _fail(exc)
+    return service.handover_view(db, handover)
 
-        edges = crud.get_rework_edges(packs)
-        examined = affected_closure(seq, op.line, packs, edges)
-        hold_list = crud.build_hold_list(packs)
+
+@router.get("/handovers/{handover_no}/check", tags=["diagnostics"])
+def check_handover(handover_no: str, db: Session = Depends(get_db)):
+    """Verify stored counters against the detail rows (diagnostic only)."""
+    begin_read(db)
+    try:
+        return service.check_invariants(db, handover_no)
+    except ServiceError as exc:
+        raise _fail(exc)
+
+
+# ------------------------------------------------------------ order level
+@router.post("/handovers/{handover_no}/sign", response_model=ActionOut, tags=["order"])
+def sign_order(handover_no: str, db: Session = Depends(get_db)):
+    return _write(db, service.sign_order, handover_no)
+
+
+@router.post("/handovers/{handover_no}/undo-sign", response_model=ActionOut, tags=["order"])
+def undo_order(handover_no: str, db: Session = Depends(get_db)):
+    return _write(db, service.undo_order, handover_no)
+
+
+@router.get("/handovers/{handover_no}/counts", response_model=OrderCountsOut, tags=["order"])
+def order_counts(handover_no: str, db: Session = Depends(get_db)):
+    begin_read(db)
+    try:
+        handover = service.get_handover(db, handover_no)
+    except ServiceError as exc:
+        raise _fail(exc)
+    return service.order_counts(handover)
+
+
+# -------------------------------------------------------------- box level
+@router.post("/handovers/{handover_no}/boxes/{box_code}/sign",
+             response_model=ActionOut, tags=["box"])
+def sign_box(handover_no: str, box_code: str, db: Session = Depends(get_db)):
+    return _write(db, service.sign_box, handover_no, box_code)
+
+
+@router.post("/handovers/{handover_no}/boxes/{box_code}/undo-sign",
+             response_model=ActionOut, tags=["box"])
+def undo_box(handover_no: str, box_code: str, db: Session = Depends(get_db)):
+    return _write(db, service.undo_box, handover_no, box_code)
+
+
+@router.get("/handovers/{handover_no}/boxes/{box_code}/counts",
+            response_model=BoxCountsOut, tags=["box"])
+def box_counts(handover_no: str, box_code: str, db: Session = Depends(get_db)):
+    begin_read(db)
+    try:
+        handover = service.get_handover(db, handover_no)
+        box = service.get_box(db, handover, box_code)
+    except ServiceError as exc:
+        raise _fail(exc)
+    return service._box_counts(handover, box)
+
+
+# ------------------------------------------------------------- meal level
+@router.get("/handovers/{handover_no}/boxes/{box_code}/meals/{box_no}",
+            response_model=MealOut, tags=["meal"])
+def get_meal(handover_no: str, box_code: str, box_no: int, db: Session = Depends(get_db)):
+    """Effective result of one meal box (explicit record, else sign state)."""
+    begin_read(db)
+    try:
+        handover = service.get_handover(db, handover_no)
+        box = service.get_box(db, handover, box_code)
+        service._check_meal_no(box, box_no)
+    except ServiceError as exc:
+        raise _fail(exc)
+    return service.meal_for(db, handover, box, box_no)
+
+
+@router.post("/handovers/{handover_no}/boxes/{box_code}/meals/{box_no}/receive",
+             response_model=ActionOut, tags=["meal"])
+def receive_meal(handover_no: str, box_code: str, box_no: int,
+                 db: Session = Depends(get_db)):
+    return _write(db, service.receive_meal, handover_no, box_code, box_no)
+
+
+@router.post("/handovers/{handover_no}/boxes/{box_code}/meals/{box_no}/return",
+             response_model=ActionOut, tags=["meal"])
+def return_meal(handover_no: str, box_code: str, box_no: int,
+                db: Session = Depends(get_db)):
+    return _write(db, service.return_meal, handover_no, box_code, box_no)
+
+
+@router.post("/handovers/{handover_no}/boxes/{box_code}/meals/{box_no}/undo",
+             response_model=ActionOut, tags=["meal"])
+def undo_meal(handover_no: str, box_code: str, box_no: int,
+              db: Session = Depends(get_db)):
+    return _write(db, service.undo_meal, handover_no, box_code, box_no)
+
+
+# ---------------------------------------------------------------- helpers
+def _write(db: Session, fn, *args) -> ActionOut:
+    begin_write(db)
+    try:
+        result = fn(db, *args)
         db.commit()
-    except Exception:
-        db.rollback()  # previous cleaning result and hold verdicts stay in force
-        raise HTTPException(500, "correction failed; previous cleaning result retained")
-
-    return CorrectCleanOut(
-        seq=seq,
-        line=op.line,
-        previous_passed=previous_passed,
-        new_passed=bool(op.passed),
-        changed=changed,
-        examined_batch_nos=examined,
-        examined_count=len(examined),
-        hold_list=hold_list,
-        message=("conclusion unchanged" if not changed
-                 else f"cleaning corrected; {len(examined)} batches re-examined, hold list regenerated"),
-    )
-
-
-# ---------------- status ----------------
-@router.get("/status", response_model=StatusOut, tags=["status"])
-def status(db: Session = Depends(get_db)):
-    ops = list(db.scalars(select(Operation)).all())
-    lines = {}
-    for line in ("A", "B"):
-        line_ops = [o for o in ops if o.line == line]
-        cleans = [o for o in line_ops if o.op_type == "clean"]
-        lines[line] = {
-            "operation_count": len(line_ops),
-            "last_clean_passed": cleans[-1].passed if cleans else None,
-        }
-    ingredient_count = db.scalar(select(func.count()).select_from(IngredientBatch)) or 0
-    return StatusOut(
-        operation_count=len(ops),
-        ingredient_count=ingredient_count,
-        lines=lines,
-    )
+    except ServiceError as exc:
+        db.rollback()
+        raise _fail(exc)
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(409, "conflicting concurrent update")
+    return result

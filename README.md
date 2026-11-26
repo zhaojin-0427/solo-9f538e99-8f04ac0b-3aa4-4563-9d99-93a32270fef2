@@ -1,45 +1,64 @@
-# 中央厨房装盒线过敏原暂扣系统
+# 盒饭交接单系统
 
-清洗复验未通过时，定位需要暂扣的盒饭：管理两条装盒线（A/B）的班次作业，
-按全班统一工序号排列，自动传播过敏原（原料、回配、线体残留），支持清洗结论
-更正与波及批次实查，并生成暂扣清单。
+收货员在 `/docs` 开盒饭交接单：每箱登记**箱码**、**已有成品批号**和**箱内连续盒号的首尾**
+（两端都计入）。开单只创建交接单与箱记录，不做任何签收。
 
-## 业务规则
+- 可**整单签收**，也可**整箱签收**；
+- 也可按「箱码 + 盒号」登记**单盒收下 / 退回**；
+- 单盒有记录时按单盒算；否则该单或该箱已签收就算收下，其余算**未点**；
+- 签收与退回都可在**登记的那一级**撤销（整单撤整单、整箱撤整箱、单盒撤单盒）；
+- 重复登记同一结果只算一次，改登记另一结果则移到另一类；
+- 整单签收后仍可登记箱签收和单盒结果（单盒结果优先于签收）；
+- 单和箱都能查**收下 / 退回 / 未点**的盒数。
 
-1. **原料批次**：登记批号与过敏原清单。
-2. **统一工序号 `seq`**：两条线的装盒与清洗共用一个递增序号，时间线按 `seq` 排列；
-   序号不可重复。
-3. **装盒**：录入成品批号、用料批号（原料或更早成品的回配）、标签过敏原。
-   成品实际过敏原 = 直接原料 ∪ 回配成品 ∪ **本线残留**；本批的全部过敏原
-   随后留在本线。回配可指向更早的任意成品（含跨线）。
-4. **开班无残留**：两线开班时残留均为空。
-5. **清洗**：合格 → 清空本线残留；不合格 → 残留保留。清洗不改变已产出的成品，
-   清洗前的成品在之后被回配时仍可带入过敏原。
-6. **暂扣判定**：
-   - 漏标：实际含有的过敏原未印在标签上；
-   - 缺项：未填用料批号或标签过敏原；
-   - 每条漏标过敏原都附追到原料的路径，如
-     `P-B2 → rework:P-A2 → residue:P-A1 → ingredient:I-EGG → egg`；
-   - 引用了不存在的原料/成品批号也列入暂扣并标注。
-7. **清洗更正**：只复核更正之后能经「本线残留」或「回配（可跨线、传递）」
-   波及到的批次，响应中返回**实查批号**（`examined_batch_nos`）。新清洗结论与
-   暂扣清单在**同一事务**生效；更正失败则回滚，沿用原结果。
+## 计数规则（精确到盒）
+
+对每个盒号，生效结果按以下优先级唯一确定：
+
+1. 有单盒记录 → 按记录（`received` / `returned`），与单、箱是否签收无关；
+2. 无单盒记录，但**箱已签收或整单已签收** → `received`；
+3. 否则 → `unmarked`（未点）。
+
+因此任一层级都满足 `received + returned + unmarked = meal_total`。
+
+## 计数不随规模增长
+
+签收、退回、撤销与数量查询只读写**本级及上级**的少量行：
+
+| 操作 | 读取/写入 |
+| --- | --- |
+| 整单签收 / 撤销 / 查整单数量 | 交接单 1 行 |
+| 整箱签收 / 撤销 / 查整箱数量 | 箱 1 行 + 交接单 1 行 |
+| 单盒收下 / 退回 / 撤销 / 查单盒 | 单盒 1 行 + 箱 1 行 + 交接单 1 行 |
+
+箱与交接单上维护聚合计数（`explicit_received`、`explicit_returned`、
+`signed_boxes_unrecorded`），登记单盒结果时在同一事务里增量维护，**不扫描**其他箱或盒。
+`GET /handovers/{no}/check` 是诊断接口，会全量核对计数与明细（不用于常见路径）。
+
+## 并发与持久化
+
+- 所有写操作在 SQLite 的 `BEGIN IMMEDIATE` 串行事务中执行：明细行与上级计数**一同提交**，
+  并发操作不会出现「明细写了、计数没加」的中间态；同一盒号重复登记由唯一约束兜底。
+- WAL + `synchronous=FULL`：提交后的结果在进程重启后仍可查到最后一次提交的状态。
+- 测试覆盖：200 个并发单盒操作后核对精确计数、整单/整箱/单盒混合并发、以及杀进程重启后
+  数量与单盒结果保持一致。
 
 ## 启动（Docker Compose）
 
 ```bash
 docker compose up --build
 # API:  http://localhost:8000
-# 文档: http://localhost:8000/docs   （可直接录入/调试）
+# 文档: http://localhost:8000/docs   （可直接开单、签收、登记与撤销）
 ```
 
-SQLite 数据文件位于卷 `kitchen_data` 内的 `/data/kitchen.db`。
+SQLite 数据文件位于卷 `handover_data` 内的 `/data/handover.db`。
 
-## 本地开发（无 Docker 时）
+### 本地开发（无 Docker）
 
 ```bash
 python3 -m venv .venv && . .venv/bin/activate
 pip install -r requirements.txt
+pip install pytest httpx
 DB_PATH=./dev.db uvicorn app.main:app --reload
 pytest -q
 ```
@@ -48,65 +67,73 @@ pytest -q
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| POST | `/ingredients` | 登记原料批次及过敏原 |
-| GET  | `/ingredients` | 原料批次列表 |
-| POST | `/operations/pack` | 装盒作业（成品批号、用料、标签过敏原） |
-| POST | `/operations/clean` | 清洗作业及合格结论 |
-| GET  | `/operations` | 按工序号列出全部作业及计算结果 |
-| GET  | `/holds` | 暂扣清单（漏标、缺项、追原料路径、未知引用） |
-| POST | `/operations/clean/{seq}/correct` | 更正清洗结论，返回实查批号与新清单 |
-| GET  | `/status` | 班次与两线状态 |
+| POST | `/handovers` | 开单：交接单号 + 每箱（箱码、成品批号、盒号首尾） |
+| GET  | `/handovers` | 交接单列表及汇总数量 |
+| GET  | `/handovers/{no}` | 单详情：全部箱与各自数量 |
+| POST | `/handovers/{no}/sign` | 整单签收（重复签收只算一次） |
+| POST | `/handovers/{no}/undo-sign` | 撤销整单签收 |
+| GET  | `/handovers/{no}/counts` | 整单收下/退回/未点 |
+| POST | `/handovers/{no}/boxes/{box}/sign` | 整箱签收 |
+| POST | `/handovers/{no}/boxes/{box}/undo-sign` | 撤销整箱签收 |
+| GET  | `/handovers/{no}/boxes/{box}/counts` | 整箱收下/退回/未点 |
+| POST | `/handovers/{no}/boxes/{box}/meals/{box_no}/receive` | 单盒收下 |
+| POST | `/handovers/{no}/boxes/{box}/meals/{box_no}/return` | 单盒退回 |
+| POST | `/handovers/{no}/boxes/{box}/meals/{box_no}/undo` | 撤销该盒的单盒记录 |
+| GET  | `/handovers/{no}/boxes/{box}/meals/{box_no}` | 单盒生效结果（记录值 / 签收推断 / 未点） |
+| GET  | `/handovers/{no}/check` | 诊断：核对计数与明细一致 |
 
 ### 示例
 
 ```bash
-# 原料
-curl -X POST localhost:8000/ingredients -H 'Content-Type: application/json' \
-  -d '{"batch_no":"I-EGG","name":"蛋液","allergens":["egg"]}'
+# 开单：B1 为 1..3 号盒，B2 为 4..6 号盒
+curl -X POST localhost:8000/handovers -H 'Content-Type: application/json' -d '{
+  "handover_no": "H-001",
+  "boxes": [
+    {"box_code":"B1","product_batch_no":"P-1","box_no_start":1,"box_no_end":3},
+    {"box_code":"B2","product_batch_no":"P-2","box_no_start":4,"box_no_end":6}
+  ]}'
 
-# 装盒（seq 为全班统一工序号）
-curl -X POST localhost:8000/operations/pack -H 'Content-Type: application/json' \
-  -d '{"seq":1,"line":"A","product_batch_no":"P-A1",
-       "refs":[{"kind":"ingredient","ref_no":"I-EGG"}],
-       "label_allergens":["egg"]}'
+# 整单签收 -> 6 盒全部算收下
+curl -X POST localhost:8000/handovers/H-001/sign
 
-# 清洗（合格）
-curl -X POST localhost:8000/operations/clean -H 'Content-Type: application/json' \
-  -d '{"seq":2,"line":"A","passed":true}'
+# 逐盒复点：2 号盒实际退回，单盒记录优先于整单签收
+curl -X POST localhost:8000/handovers/H-001/boxes/B1/meals/2/return
+curl localhost:8000/handovers/H-001/counts     # received 5 / returned 1 / unmarked 0
 
-# 回配更早成品（kind=rework，可跨线）
-curl -X POST localhost:8000/operations/pack -H 'Content-Type: application/json' \
-  -d '{"seq":3,"line":"B","product_batch_no":"P-B2",
-       "refs":[{"kind":"rework","ref_no":"P-A1"}],"label_allergens":[]}'
+# 撤销该单盒记录 -> 回到整单签收的推断结果
+curl -X POST localhost:8000/handovers/H-001/boxes/B1/meals/2/undo
 
-# 更正清洗结论：只复核波及批次，返回实查批号，清单一同生效
-curl -X POST localhost:8000/operations/clean/2/correct \
-  -H 'Content-Type: application/json' -d '{"passed":false}'
+# 整箱签收后再整单签收、再撤销整单；箱签收保持不变
+curl -X POST localhost:8000/handovers/H-001/boxes/B2/sign
+curl -X POST localhost:8000/handovers/H-001/sign
+curl -X POST localhost:8000/handovers/H-001/undo-sign
+curl localhost:8000/handovers/H-001/boxes/B2/counts   # 仍为 3 盒收下
 ```
 
 ## 测试
 
-`tests/test_api.py` 含 10 个端到端用例，覆盖：开班无残留、原料继承、漏标/缺项、
-未知批号、工序号冲突、残留与合格清洗、清洗前成品经回配带入、**跨线回配的清洗
-更正（实查批号闭包 + 追原料路径 + 再改回）**、更正失败沿用原结果等。
-
 ```bash
-pytest -q
-# 另见 scripts/smoke.sh：对真实 HTTP 服务的完整场景试跑
+pytest -q                         # 11 个 TestClient 端到端用例
+pytest -q tests/test_live.py      # 4 个真实 uvicorn 进程用例：并发/重启持久化
+scripts/smoke.sh                  # 对已启动服务的 HTTP 试跑（冒烟）
 ```
+
+`tests/test_api.py` 覆盖开单校验、整单/整箱/单盒签收与撤销、单盒优先于签收、
+重复登记只算一次、盒号越界、写失败整笔回滚，以及**访问语句数不随箱数增长**。
+`tests/test_live.py` 另起真实 uvicorn 进程，覆盖 200 并发单盒操作后的精确计数、
+整单/整箱/单盒混合并发的一致性，以及重启后读取最后提交结果。
 
 ## 目录结构
 
 ```
 app/
   main.py        FastAPI 入口（/docs）
-  routers.py     路由与清洗更正事务
+  routers.py     路由；写操作统一 BEGIN IMMEDIATE 事务
+  service.py     开单、签收/退回/撤销、计数与自检
+  models.py      ORM：handovers / boxes / meal_results
   schemas.py     请求/响应模型
-  models.py      SQLite ORM（原料、作业、用料引用）
-  engine.py      纯函数传播引擎（残留/回配/路径/波及闭包）
-  crud.py        DB 与引擎桥接、全量重算与持久化
-  database.py    SQLite engine/session
-tests/           pytest 端到端测试
-scripts/smoke.sh 真实服务 HTTP 试跑脚本
+  database.py    SQLite engine、WAL、会话
+tests/           pytest 端到端与真实服务并发测试
+scripts/smoke.sh 真实服务 HTTP 试跑
 docker-compose.yml / Dockerfile
 ```
